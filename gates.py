@@ -28,8 +28,21 @@ import db
 from migrations_p1 import ensure_p1_schema
 
 CST = timezone(timedelta(hours=8))
-GSC_PULL = os.path.expanduser(
-    "~/workspace/goals/1/hidden_files/geo-p0/gsc-2026-11-02/pull-2026-11-02.json")
+GSC_PULL_DIR = os.path.expanduser(
+    "~/workspace/goals/1/hidden_files/geo-p0/gsc-2026-11-02")
+GSC_PULL = os.path.join(GSC_PULL_DIR, "pull-2026-11-02.json")
+
+
+def latest_gsc_pull_path() -> str | None:
+    """取 gsc 目录里日期最新的 pull-YYYY-MM-DD.json（修 2026-11-16：旧版写死 11-02 文件，报告 GSC 窗口滞后）。"""
+    try:
+        names = [n for n in os.listdir(GSC_PULL_DIR)
+                 if n.startswith("pull-") and n.endswith(".json")]
+    except OSError:
+        return None
+    if not names:
+        return None
+    return os.path.join(GSC_PULL_DIR, sorted(names)[-1])
 # 设计 §3 小流量规则：周曝光 < 约 1000 的站只做 L1–L3
 WEEKLY_IMPRESSIONS_FLOOR = 1000
 
@@ -49,8 +62,9 @@ def now_iso() -> str:
 
 
 # ---------------------------------------------------------------- 证据装载
-def load_gsc_evidence(path: str = GSC_PULL) -> dict:
-    """从 GSC pull JSON 拼闸门用的证据。文件缺失时返回 unknown，不假装有数据。"""
+def load_gsc_evidence(path: str | None = None) -> dict:
+    """从 GSC pull JSON 拼闸门用的证据。默认取最新 pull；文件缺失时返回 unknown，不假装有数据。"""
+    path = path or latest_gsc_pull_path() or GSC_PULL
     if not os.path.exists(path):
         return {"available": False, "reason": f"GSC 证据文件不存在：{path}"}
     with open(path, encoding="utf-8") as f:
@@ -65,6 +79,7 @@ def load_gsc_evidence(path: str = GSC_PULL) -> dict:
     return {
         "available": True,
         "site": d.get("site"),
+        "pull_date": os.path.basename(path)[5:-5],
         "window": f"{d.get('start')} → {d.get('end')}",
         "impressions_28d": impressions,
         "clicks_28d": totals.get("clicks", 0),

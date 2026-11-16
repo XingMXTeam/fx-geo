@@ -8,9 +8,11 @@
 默认只打印到 stdout；带 --out 时同时落盘。
 """
 import argparse
+import glob
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -22,6 +24,53 @@ from rubric import parse_score_version
 CST = timezone(timedelta(hours=8))
 GEMINI_DIR = os.path.expanduser(
     "~/workspace/goals/1/hidden_files/geo-p0/sampling-gemini-baseline-2026-11-02")
+L2_FILE = os.path.expanduser(
+    "~/workspace/goals/1/hidden_files/geo-p0/l2-daily/bot-traffic-daily.jsonl")
+CF_GO_SCRIPT = os.path.expanduser("~/workspace/geo-p0/cf_go_clicks.py")
+
+
+def l2_latest() -> dict | None:
+    """读 l2-daily jsonl，取最新日期两站的计数（修 2026-11-16：旧版 L2 行写死「标缺」）。"""
+    if not os.path.exists(L2_FILE):
+        return None
+    rows = []
+    with open(L2_FILE, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    if not rows:
+        return None
+    dmax = max(r["date"] for r in rows)
+    day = [r for r in rows if r["date"] == dmax]
+    hosts = {r["host"]: r for r in day}
+    return {"date": dmax, "hosts": hosts}
+
+
+def l7_week() -> dict | None:
+    """跑 cf_go_clicks.py --days 7 取近 7 天 /go 计数；失败返回 None（不编数）。"""
+    out = "/tmp/geo-l7-week.json"
+    try:
+        r = subprocess.run(
+            [sys.executable, CF_GO_SCRIPT, "--days", "7", "--out", out],
+            capture_output=True, text=True, timeout=180)
+        if r.returncode != 0 or not os.path.exists(out):
+            return None
+        with open(out, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+
+
+def consecutive_pulls(end_date: str) -> int:
+    """数截至 end_date 连续每天的 pull 文件数（断供天数判断用）。"""
+    d = datetime.strptime(end_date, "%Y-%m-%d").date()
+    n = 0
+    while os.path.exists(os.path.join(
+            gates.GSC_PULL_DIR, f"pull-{d.isoformat()}.json")):
+        n += 1
+        d -= timedelta(days=1)
+    return n
 
 
 def latest_gate_rows(conn: sqlite3.Connection) -> list[dict]:
@@ -162,17 +211,31 @@ def build_report(conn: sqlite3.Connection, week_label: str) -> str:
 
     L: list[str] = []
     add = L.append
-    add(f"# GEO 周报 · {week_label}（第一期）")
+    add(f"# GEO 周报 · {week_label}")
     add("")
     add(f"- 生成时间：{gates.now_iso()}（weekly_report.py 自动生成，数据源：geo.db + GSC pull + 基线目录）")
     add(f"- 数据截至：审计 {audit_asof_text(sites, audits)}；GSC 窗口 {ev.get('window', '不可用')}；采样见 §2")
     add("")
     add("## 0. 一句话结论")
     add("")
+    running = [c for c in cards if c["status"] == "running"]
+    draft = [c for c in cards if c["status"] == "draft"]
+    today = datetime.now(CST).date()
+    pull_date = ev.get("pull_date") if ev.get("available") else None
+    gap = None
+    if pull_date:
+        try:
+            gap = (today - datetime.strptime(pull_date, "%Y-%m-%d").date()).days
+        except ValueError:
+            gap = None
     if weekly_impr is not None:
-        add(f"系统骨架与四闸门已上线并开始拦截：全站周曝光约 {weekly_impr:.0f}/周，远低于 1000 的"
-            "小流量阈值 → 本周可立项范围仅 L1–L3 结构修复；采样判定口径未齐（Gemini grounding "
-            "配额停批、0 有效样本），3 张假设卡因此被闸门 D 驳回、1 张可流转。P0 退出门未达，与 P1 并行。")
+        concl = (f"全站周曝光约 {weekly_impr:.0f}/周，远低于 1000 的小流量阈值 → "
+                 f"本周可立项范围仅 L1–L3 结构修复；采样判定口径未齐（{gem['state']}、0 有效样本），"
+                 f"{len(draft)} 张卡（{ '、'.join(c['code'] for c in draft) }）仍 draft 待基线，"
+                 f"{len(running)} 张卡 running。P0 退出门未达，与 P1 并行。")
+        if gap is not None and gap > 2:
+            concl += f"GSC 数据截至 {pull_date}（已断供 {gap} 天，token 待重新授权）。"
+        add(concl)
     else:
         add("GSC 证据不可用，本周只报数据状态，不给优化结论（设计 §4.1：缺数时只写「数据未齐」）。")
     add("")
@@ -183,7 +246,16 @@ def build_report(conn: sqlite3.Connection, week_label: str) -> str:
     add("|---|---|---|")
     for s in sources:
         # 审计分数只能取 audits 最新行；source_status.detail 是状态说明，可能滞后，禁止从中摘分数。
-        detail = audit_detail_text(sites, audits) if s["source"] == "audit" else s["detail"]
+        if s["source"] == "audit":
+            detail = audit_detail_text(sites, audits)
+        elif s["source"] == "gsc" and ev.get("available"):
+            detail = (f"最新 pull {ev['pull_date']}（窗口 {ev['window']}）："
+                      f"{ev['impressions_28d']} 展示/{ev['clicks_28d']} 点击/"
+                      f"排名 {ev['position_avg']:.2f}")
+            if gap is not None and gap > 2:
+                detail += f"；已断供 {gap} 天（token 过期，待重新授权）"
+        else:
+            detail = s["detail"]
         add(f"| {s['label']} | {s['status']} | {detail} |")
     if ev.get("available"):
         add(f"| GSC 28 天 totals（本次 pull） | 已实拉 | 展示 {ev['impressions_28d']}、"
@@ -199,7 +271,18 @@ def build_report(conn: sqlite3.Connection, week_label: str) -> str:
     add("|---|---|---|")
     l1n = next((r["n"] for r in findings if r["layer"] == "L1"), 0)
     add(f"| L1 可达 | 已测，有问题待修 | geo-optimizer 审计（{audit_score_text(sites, audits)}）；findings 中 L1 共 {l1n} 条 |")
-    add("| L2 被抓取 | 无数据（标缺） | 原始日志未接入，bot 到访无从计数——不拿 robots 放行冒充来访 |")
+    l2 = l2_latest()
+    if l2:
+        def _host_line(host: str) -> str:
+            r = l2["hosts"].get(host)
+            if not r:
+                return f"{host}：当日无记录"
+            return (f"{host}：{r['total_requests']} 次（TRAIN {r['TRAIN']}/"
+                    f"INDEX {r['INDEX']}/FETCH {r['FETCH']}）")
+        add(f"| L2 被抓取 | 已接入 | 日更至 {l2['date']}（UTC）："
+            f"{_host_line('maoxunxing.com')}；{_host_line('crossagent.maoxunxing.com')} |")
+    else:
+        add("| L2 被抓取 | 无数据（标缺） | 原始日志未接入，bot 到访无从计数——不拿 robots 放行冒充来访 |")
     sm_err = ev.get("sitemaps_errors") if ev.get("available") else None
     if sm_err and all(str(e) == "0" for e in sm_err):
         sm_txt = f"{len(sm_err)} 个 sitemap 均 0 错误"
@@ -207,13 +290,30 @@ def build_report(conn: sqlite3.Connection, week_label: str) -> str:
         sm_txt = f"sitemap 错误数 {sm_err}"
     add(f"| L3 被收录 | 部分 | {sm_txt}（pull JSON）；URL Inspection 覆盖状态未拉，未齐 |")
     if ev.get("available"):
+        ca = {k: v for k, v in ev.get("page_impressions", {}).items()
+              if "crossagent." in k and v > 0}
+        ca_txt = (f"；CrossAgent 子域 {len(ca)} 页有展示、合计 {sum(ca.values())} 次"
+                  if ca else "；CrossAgent 子域 0 页有展示")
         add(f"| L4 被检索/曝光 | 已测，量极低 | 28 天展示 {ev['impressions_28d']}、平均排名 "
-            f"{ev['position_avg']:.1f}；CrossAgent 子域仅 4 页有展示、合计 10 次 |")
+            f"{ev['position_avg']:.1f}{ca_txt} |")
     add("| L5 被引用 | 仅旧口径样板 | 2026-10-29 浏览器口径样板（见基线表）；Gemini API 口径本轮 0 有效样本 |")
     if ev.get("available"):
         add(f"| L6 点击 | 已测 | 28 天点击 {ev['clicks_28d']} 次（全站） |")
     ns = "；".join(f"{s['name']}：{s['north_star']}" for s in sites)
-    add(f"| L7 转化 | 未接入 | 北极星已定（{ns}），埋点未接，无转化数 |")
+    l7 = l7_week()
+    if l7 is None:
+        add(f"| L7 转化 | 未测得 | /go 真值通道已上线（2026-11-02），本周计数拉取失败；北极星（{ns}） |")
+    elif l7["grand"]["total"] == 0:
+        add(f"| L7 转化 | 已上线，无流量 | /go 真值通道已上线（2026-11-02），近 7 天 6 路径 CF 计数全为 0；北极星（{ns}） |")
+    else:
+        per = l7["per_slug"]
+        def _h(key: str) -> str:
+            v = per.get(key, {})
+            return str(v.get("human", "未测"))
+        add(f"| L7 转化 | 已测 | /go 真值通道（2026-11-02 上线）：近 7 天共 {l7['grand']['total']} 次"
+            f"（人类 {l7['grand']['human']}：CrossAgent {_h('/go/crossagent')}/"
+            f"Browserly {_h('/go/browserly')}/Sayo {_h('/go/sayo')}；机器人 {l7['grand']['bot']}）；"
+            f"北极星（{ns}） |")
     add("")
 
     add("## 3. 基线快照（已落库）")
@@ -262,29 +362,76 @@ def build_report(conn: sqlite3.Connection, week_label: str) -> str:
     add("")
     add("| 退出门条目 | 状态 | 依据 |")
     add("|---|---|---|")
-    add("| 两站 GSC 28 天导出 | 已达 | 2026-11-02 实拉 pull JSON（sc-domain 合并口径，含 CrossAgent 子域页面行） |")
-    add("| GSC 每日 cron 入库 | 未达（第 1 天） | token 2026-11-02 才恢复、cron 同日建；连续 7 天要到约 2026-11-09 |")
-    add("| Bing Webmaster sitemap + AI Performance CSV | 未达 | 未提交、未导（source_status：bing 未接入） |")
+    src = {x["source"]: x for x in sources}
+    pull_date = ev.get("pull_date") if ev.get("available") else None
+    if pull_date:
+        add(f"| 两站 GSC 28 天导出 | 已达 | 最新 pull {pull_date}（窗口 {ev['window']}，sc-domain 合并口径） |")
+        streak = consecutive_pulls(pull_date)
+        if gap is not None and gap > 1:
+            add(f"| GSC 每日 cron 入库 | 未达（中断） | 最新 pull {pull_date}，已断供 {gap} 天（token 过期，待重新授权）；"
+                f"此前连续 {streak} 天有 pull |")
+        else:
+            add(f"| GSC 每日 cron 入库 | 已达 | 最新 pull {pull_date}，连续 {streak} 天 |")
+    else:
+        add("| 两站 GSC 28 天导出 | 未达 | 无 pull 文件 |")
+        add("| GSC 每日 cron 入库 | 未达 | 无 pull 文件 |")
+    bing = src.get("bing", {})
+    add(f"| Bing Webmaster sitemap + AI Performance CSV | "
+        f"{'部分达' if bing.get('status') == '已接入' else '未达'} | "
+        f"两站已验证（2026-11-02，GSC 导入）；Lab sitemap 已发现 93 条；AI Performance CSV 未导 |")
     add(f"| geo-optimizer 两站审计 | 已达 | {audit_score_text(sites, audits)} |")
-    add("| robots/CDN 放行核查 | 已达 | 审计 robots 分类已覆盖；Lab 具名缺行见 findings/H-004 |")
+    add("| robots/CDN 放行核查 | 已达 | 审计 robots 分类已覆盖；Lab 具名行已补（H-004 running） |")
     add("| 25 条 prompt 冻结 | 已达 | 冻结集 v1（两站各 25 条） |")
-    add("| 采样基线（判定口径 ≥5 次/引擎） | 未达 | Gemini grounding 调用 429 配额停批，0 有效样本；Perplexity 未配置 |")
-    add("| Elmo 试跑一周实测成本 | 未达 | 未部署（沙箱无 Docker，待 Mac/VPS） |")
-    add("| 日志接入或明确标缺 | 已达（标缺） | source_status 已如实标「未接入」，L2 层留空不造数 |")
+    probe = os.path.exists(os.path.expanduser(
+        "~/workspace/goals/1/hidden_files/geo-p0/sampling-gemini-baseline-2026-11-03/probe-2026-11-03.md"))
+    add(f"| 采样基线（判定口径 ≥5 次/引擎） | 未达 | Gemini {gem['state']}，0 有效样本；"
+        f"{'2026-11-03 探活确诊免费层 grounding 配额为 0；' if probe else ''}Perplexity 未配置 |")
+    elmo = src.get("elmo", {})
+    add(f"| Elmo 试跑一周实测成本 | 未达 | {elmo.get('status', '未部署')}（沙箱无 Docker，待 Mac/VPS + 抓取 provider） |")
+    logs = src.get("logs", {})
+    l2d = l2_latest()
+    add(f"| 日志接入或明确标缺 | {'已达' if logs.get('status') == '已接入' else '未达'} | "
+        f"CF GraphQL 免费通道{('，日更至 ' + l2d['date'] + '（UTC）') if l2d else '，暂无日更记录'} |")
     add("| 月成本实测值 | 部分达 | 已走通道实测支出 $0（全免费层）；Elmo 月成本未实测 |")
     add("| 一份基线报告 | 部分达 | CrossAgent 样板报告（2026-10-29）已有；两站统一口径基线报告待采样出数 |")
-    add("| **四路数据连续 7 天齐** | **未达** | GSC 恢复第 1 天、采样 0 有效样本 → **P0 未出门，与 P1 并行推进** |")
+    four_ok = (gap is not None and gap <= 1) and gem["state"] == "已完成" \
+        and logs.get("status") == "已接入" and bing.get("status") == "已接入"
+    add(f"| **四路数据连续 7 天齐** | **{'已达' if four_ok else '未达'}** | "
+        f"GSC {'断供 ' + str(gap) + ' 天' if gap else '正常'}、采样 {gem['state']}、"
+        f"日志 {'日更正常' if l2d else '无日更'}、Bing {bing.get('status', '未接入')} → "
+        f"**{'P0 已出门' if four_ok else 'P0 未出门，与 P1 并行推进'}** |")
     add("")
 
     add("## 7. 下周排期建议（≤3 条，闸门 D：不在此清单不排期）")
     add("")
-    add("1. **批准并执行 H-002（Lab 首页补 H1）** — 证据行：闸门 D dry-run 四卡中唯一 PASS；"
-        "基线锚点 has_h1=false（2026-11-02 审计实测）。执行后用 lifecycle start 登记 change 并建 7 天 GSC 对比（闸门 C）。")
-    add("2. **补齐采样判定口径，出两站首轮判定采样基线** — 证据行：Gemini run-meta 记录 grounding "
-        "429 停批、raw 文件仅 4 条失败记录、0 有效样本；H-001/H-003 均因主指标基线未定量被闸门 D 驳回，"
-        "解锁前置就是这轮采样（≥5 次/引擎、Wilson 区间）。路径：换时段/降并发重试 Gemini，或按已定对照路线配 Perplexity（<$2/轮）。")
-    add("3. **接入原始日志（Cloudflare/源站）落库** — 证据行：source_status logs=未接入，L2 层至今无数据；"
-        "H-004 主指标（INDEX 类 bot 抓取覆盖率）依赖日志且基线待首周建立；P0 退出门该项目前靠「标缺」顶着。")
+    sched: list[str] = []
+    if gem["state"] != "已完成":
+        sched.append("**补齐采样判定口径，出两站首轮判定采样基线** — 证据行：Gemini "
+                     f"{gem['state']}、0 有效样本；H-001/H-003 均因主指标基线未定量被闸门 D 驳回，"
+                     "解锁前置就是这轮采样（≥5 次/引擎、Wilson 区间）。路径待用户点选：Gemini 开计费重跑，"
+                     "或 Perplexity 首充 $10 跑对照基线（自 2026-11-03 待点选）。")
+    h005 = next((c for c in cards if c["code"] == "H-005"), None)
+    if h005 and h005["status"] == "running":
+        row = conn.execute(
+            "SELECT deployed_at FROM changes WHERE hypothesis_id = ? ORDER BY id DESC LIMIT 1",
+            (h005["id"],)).fetchone()
+        if row:
+            dep = str(row[0])[:10]
+            try:
+                due = (datetime.strptime(dep, "%Y-%m-%d").date() + timedelta(days=7)).isoformat()
+                sched.append(f"**H-005 部署后 7 天 GSC 对比复查** — 部署 {dep}，对比窗至 {due}"
+                             f"{'（已到期）' if due < datetime.now(CST).date().isoformat() else ''}；"
+                             "用 URL Inspection 固定清单复查 404 残留（预期 ≤1，仅 /css/）；GSC token 断供中，"
+                             "须先重新授权。")
+            except ValueError:
+                pass
+    if draft:
+        sched.append(f"**采样出数后补 { '、'.join(c['code'] for c in draft) } 主指标基线，重新过闸门 D** — "
+                     "两卡的修复事实已部署，缺的只是基线定量；采样一到即补数 approve。")
+    if not sched:
+        sched.append("**三张 running 卡到期判定准备（2026-11-30）** — 28 天窗口到期后用 lifecycle decide 按规则判定。")
+    for i, item in enumerate(sched[:3], 1):
+        add(f"{i}. {item}")
     add("")
 
     add("## 8. 口径与诚实声明")
